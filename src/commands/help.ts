@@ -82,7 +82,7 @@ ${b("Commands")}
   reset [project]              revert all projects or one path/basename/unique partial match
   extract                      move the active YAML source to shared storage
   format                       format active YAML sources using block style
-  worktree [branch] [--no-switch]
+  worktree [branch] [--defaults] [--no-switch]
                                create a git worktree and open a shell in it
   man                          print this reference
 
@@ -117,8 +117,10 @@ ${b("Worktrees")}
   to create the worktree without opening a shell.
 
   Optional .worktreeinclude entries are copied. Select an existing preset or
-  create one in an existing YAML source or a worktree-local source. Optional
-  hooks run after activation with WORKTREE_PATH, BRANCH_NAME, and QUICKENV_PRESET.
-  Arguments after -- are passed to the hook.
+  create one in an existing YAML source or a worktree-local source. Pass
+  --defaults to load personal defaults from ~/.config/quickenv/config.yaml
+  (or $QUICKENV_CONFIG). Optional hooks run after activation with
+  WORKTREE_PATH, BRANCH_NAME, QUICKENV_PRESET, and QUICKENV_DEFAULTS=1 when
+  --defaults is passed. Arguments after -- are passed to the hook.
 `);
   });

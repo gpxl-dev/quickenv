@@ -18,6 +18,8 @@ import {
   copyWorktreeIncludeFiles,
   createPresetInSource,
   getDefaultWorktreePath,
+  renderDefaultPresetName,
+  resolveDefaultWorktreePath,
   resolveWorktreeBranchSource,
 } from "./create-worktree";
 
@@ -32,6 +34,25 @@ describe("create-worktree path", () => {
     expect(
       getDefaultWorktreePath("/tmp/quickenv", "feature/new-command"),
     ).toBe("/tmp/feature-new-command");
+  });
+
+  test("resolves default worktree path templates and preset names", () => {
+    expect(resolveDefaultWorktreePath("/tmp/quickenv", "curve-separation")).toBe(
+      "/tmp/curve-separation",
+    );
+    expect(
+      resolveDefaultWorktreePath(
+        "/tmp/repo/main",
+        "feature/curve-separation",
+        "../wt/{branch}",
+      ),
+    ).toBe("/tmp/repo/wt/feature-curve-separation");
+    expect(renderDefaultPresetName("curve-separation")).toBe(
+      "worktree-curve-separation",
+    );
+    expect(
+      renderDefaultPresetName("feature/curve-separation", "wt-{branch}"),
+    ).toBe("wt-feature-curve-separation");
   });
 
   test("copies the default Quickenv config", async () => {
@@ -224,6 +245,39 @@ echo "Hook ran for branch: $BRANCH_NAME" > "$WORKTREE_PATH/hook-sh-ran.txt"
       buildPostWorktreeHookEnv("/tmp/repo-feature", "feature", "local", {
         PATH: "/bin",
       }),
+    ).toEqual({
+      PATH: "/bin",
+      WORKTREE_PATH: "/tmp/repo-feature",
+      BRANCH_NAME: "feature",
+      QUICKENV_PRESET: "local",
+    });
+  });
+
+  test("sets QUICKENV_DEFAULTS only when defaults mode is enabled", () => {
+    expect(
+      buildPostWorktreeHookEnv(
+        "/tmp/repo-feature",
+        "feature",
+        "worktree-feature",
+        { PATH: "/bin" },
+        { defaults: true },
+      ),
+    ).toEqual({
+      PATH: "/bin",
+      WORKTREE_PATH: "/tmp/repo-feature",
+      BRANCH_NAME: "feature",
+      QUICKENV_PRESET: "worktree-feature",
+      QUICKENV_DEFAULTS: "1",
+    });
+
+    expect(
+      buildPostWorktreeHookEnv(
+        "/tmp/repo-feature",
+        "feature",
+        "local",
+        { PATH: "/bin", QUICKENV_DEFAULTS: "1" },
+        { defaults: false },
+      ),
     ).toEqual({
       PATH: "/bin",
       WORKTREE_PATH: "/tmp/repo-feature",

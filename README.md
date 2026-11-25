@@ -160,7 +160,7 @@ Target precedence, highest to lowest: `presets.<preset>.target`, `projects[].tar
 | `extract` | Move the active YAML secret source to a shared directory and link worktrees. |
 | `format` | Rewrite active YAML sources using block-style mappings and sequences. |
 | `man` | Print detailed built-in reference. |
-| `worktree <branch> [--no-switch]` | Create a Git worktree with quickenv setup and open a shell in it. |
+| `worktree <branch> [--defaults] [--no-switch]` | Create a Git worktree with quickenv setup and open a shell in it. |
 | `--no-traversal` | Require the current directory to contain `quickenv.yaml`. |
 
 For every command except `init`, quickenv searches upward for the nearest `quickenv.yaml` and runs from that root.
@@ -222,7 +222,40 @@ quickenv worktree provider-release --path ../repo-provider-release --preset loca
 
 `--preset <name>` skips the preset setup prompts and automatically copies the default secret source if needed. Use `--skip-preset` to leave the worktree without an active preset instead.
 
-Without terminal stdin, Quickenv uses noninteractive mode automatically. Pass `--non-interactive` to require it in a terminal too. This mode requires a branch and either `--preset` or `--skip-preset`, uses the default sibling directory when `--path` is omitted, copies the default source without confirmation, and never opens a shell. Unknown presets and protected presets fail before worktree creation. Protected presets still require interactive confirmation; there is no bypass flag. Post-worktree hooks still run, so hooks used in automation must also avoid prompts.
+For reusable personal defaults stored outside any repository, create `~/.config/quickenv/config.yaml` (or set `$XDG_CONFIG_HOME` / `$QUICKENV_CONFIG`) and pass `--defaults`:
+
+```yaml
+worktree:
+  # Optional: path template (omit for default sibling directory)
+  # path: ../worktrees/{branch}
+  # copyConfig: true
+  # switch: true
+  # verbose: false
+  # hookArgs: [--clone-db]
+  preset:
+    mode: new # "new" | "existing" | "skip"
+    name: "worktree-{branch}" # optional for mode: new
+    source: worktree # "worktree" (.quickenv/.env.worktree.yaml) or an existing YAML source path
+    extends: local # optional parent preset
+
+# Optional per-repository overrides (longest matching directory path wins)
+repos:
+  ~/dev/my-project:
+    worktree:
+      preset:
+        mode: existing
+        name: local
+```
+
+Then run:
+
+```bash
+quickenv worktree curve-separation --defaults
+```
+
+CLI flags (`--path`, `--preset`, `--skip-preset`, `--no-switch`, `--verbose`, and `-- <hookArgs>`) override or extend the configured defaults.
+
+Without terminal stdin, Quickenv uses noninteractive mode automatically. Pass `--non-interactive` to require it in a terminal too. This mode requires a branch and `--preset`, `--skip-preset`, or `--defaults` (with `worktree.preset` configured), uses the default sibling directory when `--path` is omitted, copies the default source without confirmation, and never opens a shell. Unknown presets and protected presets fail before worktree creation. Protected presets still require interactive confirmation; there is no bypass flag. Post-worktree hooks still run, so hooks used in automation must also avoid prompts.
 
 Optional `.worktreeinclude` files are copied into the new worktree, for example:
 
@@ -244,7 +277,7 @@ Optional hooks run after preset setup:
 .quickenv/hooks/post-worktree.sh
 ```
 
-Hook env vars: `WORKTREE_PATH`, `BRANCH_NAME`, and `QUICKENV_PRESET` when preset setup completed. Arguments after `--` are passed to the hook, so automation can answer a hook's own questions:
+Hook env vars: `WORKTREE_PATH`, `BRANCH_NAME`, `QUICKENV_PRESET` when preset setup completed, and `QUICKENV_DEFAULTS=1` when `--defaults` was passed. Arguments after `--` (appended after any `worktree.hookArgs` defaults) are passed to the hook, so hooks can react automatically:
 
 ```bash
 quickenv worktree provider-release --preset local -- --clone-db

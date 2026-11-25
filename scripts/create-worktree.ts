@@ -19,6 +19,14 @@ import {
 } from "../src/core/parser";
 import { performSwitch } from "../src/commands/switch";
 import { writePrivateFileAtomic } from "../src/core/files";
+import {
+  expandHome,
+  getUserConfigPath,
+  loadUserConfig,
+  resolveWorktreeDefaults,
+  type WorktreeDefaults,
+  type WorktreeNewPresetDefaults,
+} from "../src/core/user-config";
 
 const WORKTREE_PRESET_SOURCE = ".quickenv/.env.worktree.yaml";
 const NO_PARENT_PRESET = "__no_parent_preset__";
@@ -28,8 +36,10 @@ interface WorktreeOptions {
   path?: string;
   from?: string;
   switch?: boolean;
+  switchExplicit?: boolean;
   preset?: string;
   skipPreset?: boolean;
+  defaults?: boolean;
   nonInteractive?: boolean;
   verbose?: boolean;
   hookArgs?: string[];
@@ -121,10 +131,132 @@ async function validateSelectedPreset(
   }
 }
 
+export function renderDefaultPresetName(
+  branch: string,
+  template = "worktree-{branch}",
+): string {
+  return sanitizeName(template.replaceAll("{branch}", branch));
+}
+
+async function resolveNewPresetFromDefaults(
+  rootDir: string,
+  branch: string,
+  presetDefaults: WorktreeNewPresetDefaults,
+  nonInteractive: boolean,
+): Promise<{
+  presetName: string;
+  sourcePath: string;
+  isWorktreeLocalSource: boolean;
+  parentPreset?: string;
+  existingPaths: string[];
+}> {
+  const config = await loadConfig(join(rootDir, "quickenv.yaml"));
+  if (!config) {
+    throw new Error("quickenv.yaml not found. Run 'quickenv init'.");
+  }
+
+  const presetName = renderDefaultPresetName(branch, presetDefaults.name);
+  if (!presetName) {
+    throw new Error("Resolved default preset name is empty.");
+  }
+  if (nonInteractive && config.presets[presetName]?.protected) {
+    throw new Error(
+      `Preset '${presetName}' is protected and requires interactive confirmation.`,
+    );
+  }
+
+  const statePath = join(rootDir, ".quickenv/.quickenv.state");
+  const envResult = await resolveEnvQuickPath(statePath);
+  const existingPaths: string[] = [];
+  for (const path of envResult.paths) {
+    if (await Bun.file(path).exists()) existingPaths.push(path);
+  }
+
+  const sections =
+    existingPaths.length > 0
+      ? await loadEnvQuickSections({
+          ...envResult,
+          path: existingPaths[existingPaths.length - 1]!,
+          paths: existingPaths,
+        })
+      : [];
+  const presetNames = getPresetNames(sections);
+  if (presetNames.includes(presetName)) {
+    throw new Error(`Preset '${presetName}' already exists.`);
+  }
+
+  const localSourcePath = join(rootDir, WORKTREE_PRESET_SOURCE);
+  const yamlSources: PresetSource[] = [];
+  for (const path of existingPaths) {
+    if (!isEnvQuickYamlPath(path)) continue;
+    yamlSources.push({
+      path,
+      label: relative(rootDir, path) || basename(path),
+      presetNames: getYamlPresetNames(await Bun.file(path).text()),
+    });
+  }
+
+  const requestedSource = presetDefaults.source ?? "worktree";
+  let sourcePath: string;
+  let isWorktreeLocalSource = false;
+  let selectedSourcePresetNames: string[] = [];
+
+  if (
+    requestedSource === "worktree" ||
+    resolveFromRoot(rootDir, expandHome(requestedSource)) === resolve(localSourcePath)
+  ) {
+    sourcePath = localSourcePath;
+    isWorktreeLocalSource = true;
+    if (await Bun.file(localSourcePath).exists()) {
+      selectedSourcePresetNames = getYamlPresetNames(
+        await Bun.file(localSourcePath).text(),
+      );
+    }
+  } else {
+    const resolvedRequested = resolveFromRoot(rootDir, expandHome(requestedSource));
+    const matched = yamlSources.find(
+      (source) =>
+        resolve(source.path) === resolvedRequested ||
+        source.label === requestedSource,
+    );
+    if (!matched) {
+      const available = yamlSources.map((source) => source.label);
+      throw new Error(
+        `Default preset source '${requestedSource}' not found among active YAML sources. Use 'worktree'${available.length > 0 ? ` or one of: ${available.join(", ")}` : ""}.`,
+      );
+    }
+    sourcePath = matched.path;
+    selectedSourcePresetNames = matched.presetNames;
+  }
+
+  const parentPreset = presetDefaults.extends ?? undefined;
+  if (parentPreset) {
+    const allSourcesAreYaml =
+      existingPaths.length > 0 && existingPaths.every(isEnvQuickYamlPath);
+    const availableParents = allSourcesAreYaml
+      ? presetNames
+      : selectedSourcePresetNames;
+    if (!availableParents.includes(parentPreset)) {
+      throw new Error(
+        `Default parent preset '${parentPreset}' not found.${availableParents.length > 0 ? ` Available presets: ${availableParents.join(", ")}` : ""}`,
+      );
+    }
+  }
+
+  return {
+    presetName,
+    sourcePath,
+    isWorktreeLocalSource,
+    parentPreset,
+    existingPaths,
+  };
+}
+
 async function configureWorktreePreset(
   worktreePath: string,
   branch: string,
   options: WorktreeOptions,
+  defaultNewPreset?: WorktreeNewPresetDefaults,
 ): Promise<string | undefined> {
   if (options.skipPreset) {
     p.log.info("Skipped Quickenv preset setup");
@@ -141,6 +273,37 @@ async function configureWorktreePreset(
   }
   const statePath = join(worktreePath, ".quickenv/.quickenv.state");
   const state = (await loadState(statePath)) as WorktreeState;
+  if (defaultNewPreset) {
+    const resolved = await resolveNewPresetFromDefaults(
+      worktreePath,
+      branch,
+      defaultNewPreset,
+      !!options.nonInteractive,
+    );
+    await createPresetInSource(
+      resolved.sourcePath,
+      resolved.presetName,
+      resolved.parentPreset,
+    );
+    if (resolved.isWorktreeLocalSource) {
+      await saveState(
+        addWorktreeSourceToState(
+          state,
+          worktreePath,
+          WORKTREE_PRESET_SOURCE,
+          resolved.existingPaths,
+        ),
+        statePath,
+      );
+    }
+    await performSwitch(resolved.presetName, worktreePath);
+    const activeState = await loadState(statePath);
+    if (activeState.activePreset !== resolved.presetName) {
+      throw new Error(`Quickenv preset '${resolved.presetName}' was not activated`);
+    }
+    p.log.success(`Configured Quickenv preset '${resolved.presetName}'`);
+    return resolved.presetName;
+  }
   const envResult = await resolveEnvQuickPath(statePath);
   const existingPaths: string[] = [];
   for (const path of envResult.paths) {
@@ -430,18 +593,38 @@ export function getDefaultWorktreePath(
   );
 }
 
+export function resolveDefaultWorktreePath(
+  mainWorktree: string,
+  branch: string,
+  pathTemplate?: string,
+): string {
+  if (!pathTemplate) {
+    return getDefaultWorktreePath(mainWorktree, branch);
+  }
+  const branchSlug = branch.replace(/\//g, "-");
+  const rendered = expandHome(pathTemplate.replaceAll("{branch}", branchSlug));
+  return resolve(mainWorktree, rendered);
+}
+
 export function buildPostWorktreeHookEnv(
   worktreePath: string,
   branch: string,
   preset?: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
+  options: { defaults?: boolean } = {},
 ): NodeJS.ProcessEnv {
-  return {
+  const env: NodeJS.ProcessEnv = {
     ...baseEnv,
     WORKTREE_PATH: worktreePath,
     BRANCH_NAME: branch,
     ...(preset ? { QUICKENV_PRESET: preset } : {}),
   };
+  if (options.defaults) {
+    env.QUICKENV_DEFAULTS = "1";
+  } else {
+    delete env.QUICKENV_DEFAULTS;
+  }
+  return env;
 }
 
 async function runPostWorktreeHook(
@@ -450,6 +633,7 @@ async function runPostWorktreeHook(
   branch: string,
   preset?: string,
   hookArgs: string[] = [],
+  options: { defaults?: boolean } = {},
 ): Promise<void> {
   const hooksDir = join(mainWorktree, ".quickenv/hooks");
   const tsHook = join(hooksDir, "post-worktree.ts");
@@ -478,7 +662,13 @@ async function runPostWorktreeHook(
   p.log.step("Running post-worktree hook...");
 
   try {
-    const env = buildPostWorktreeHookEnv(worktreePath, branch, preset);
+    const env = buildPostWorktreeHookEnv(
+      worktreePath,
+      branch,
+      preset,
+      process.env,
+      options,
+    );
 
     if (hookType === "ts") {
       // Run TypeScript hook with bun from the new worktree directory
@@ -523,14 +713,60 @@ async function createWorktree(branchArg: string | WorktreeOptions, opts?: Worktr
   if (options.preset !== undefined && options.skipPreset) {
     throw new Error("--preset and --skip-preset cannot be used together.");
   }
-  if (options.nonInteractive && !options.preset && !options.skipPreset) {
-    throw new Error("Noninteractive worktree setup requires --preset <name> or --skip-preset.");
+  if (options.nonInteractive && !options.preset && !options.skipPreset && !options.defaults) {
+    throw new Error("Noninteractive worktree setup requires --preset <name>, --skip-preset, or --defaults.");
   }
   const branchFromArg = typeof branchArg === 'string' ? branchArg : undefined;
 
   p.intro("quickenv worktree");
 
   const mainWorktree = await findGitRoot(process.cwd());
+
+  let worktreeDefaults: WorktreeDefaults | undefined;
+  if (options.defaults) {
+    const configPath = getUserConfigPath();
+    const loaded = await loadUserConfig(configPath);
+    if (!loaded) {
+      throw new Error(
+        `No quickenv user config found at ${configPath}. Create it with a 'worktree' section to use --defaults.`,
+      );
+    }
+    const resolvedDefaults = resolveWorktreeDefaults(loaded.config, mainWorktree);
+    if (!resolvedDefaults) {
+      throw new Error(
+        `No worktree defaults configured in ${loaded.path}. Add a 'worktree' section or a matching 'repos' entry.`,
+      );
+    }
+    worktreeDefaults = resolvedDefaults;
+    p.log.info(`Using defaults from ${loaded.path}`);
+  }
+
+  const effectivePreset =
+    options.preset ??
+    (!options.skipPreset && worktreeDefaults?.preset?.mode === "existing"
+      ? worktreeDefaults.preset.name
+      : undefined);
+  const effectiveSkipPreset = Boolean(
+    options.skipPreset ||
+      (!options.preset && worktreeDefaults?.preset?.mode === "skip"),
+  );
+  const defaultNewPreset =
+    !options.preset &&
+    !options.skipPreset &&
+    worktreeDefaults?.preset?.mode === "new"
+      ? worktreeDefaults.preset
+      : undefined;
+
+  if (
+    options.nonInteractive &&
+    !effectivePreset &&
+    !effectiveSkipPreset &&
+    !defaultNewPreset
+  ) {
+    throw new Error(
+      "Noninteractive worktree setup requires --preset <name>, --skip-preset, or a worktree.preset default.",
+    );
+  }
 
   // Get or prompt for branch name
   let branch = branchFromArg || options.branch;
@@ -552,7 +788,9 @@ async function createWorktree(branchArg: string | WorktreeOptions, opts?: Worktr
 
   // Determine worktree path
   let worktreePath = options.path;
-  if (!worktreePath && options.nonInteractive) {
+  if (!worktreePath && options.defaults) {
+    worktreePath = resolveDefaultWorktreePath(mainWorktree, branch, worktreeDefaults?.path);
+  } else if (!worktreePath && options.nonInteractive) {
     worktreePath = getDefaultWorktreePath(mainWorktree, branch);
   }
   if (!worktreePath) {
@@ -575,8 +813,15 @@ async function createWorktree(branchArg: string | WorktreeOptions, opts?: Worktr
   worktreePath = resolve(mainWorktree, worktreePath);
 
   // Reject invalid or protected unattended selections before creating a worktree.
-  if (options.preset) {
-    await validateSelectedPreset(mainWorktree, options.preset, !!options.nonInteractive);
+  if (effectivePreset) {
+    await validateSelectedPreset(mainWorktree, effectivePreset, !!options.nonInteractive);
+  } else if (defaultNewPreset) {
+    await resolveNewPresetFromDefaults(
+      mainWorktree,
+      branch,
+      defaultNewPreset,
+      !!options.nonInteractive,
+    );
   }
 
   // Check if worktree already exists
@@ -616,9 +861,10 @@ async function createWorktree(branchArg: string | WorktreeOptions, opts?: Worktr
     options.from ? join(options.from, ".worktreeinclude") : undefined
   );
 
+  const verbose = options.verbose ?? worktreeDefaults?.verbose ?? false;
   if (copiedFiles.length > 0) {
     p.log.success(`Copied ${copiedFiles.length} file(s)`);
-    if (options.verbose) {
+    if (verbose) {
       for (const file of copiedFiles) {
         console.log(`  • ${file}`);
       }
@@ -629,10 +875,12 @@ async function createWorktree(branchArg: string | WorktreeOptions, opts?: Worktr
 
   const sourceConfig = await getQuickenvConfigPath(mainWorktree);
   if (sourceConfig && !(await Bun.file(join(worktreePath, sourceConfig)).exists())) {
-    const shouldCopyConfig = options.nonInteractive || options.preset !== undefined || await p.confirm({
-      message: `Copy ${sourceConfig} to the new worktree?`,
-      initialValue: true,
-    });
+    const shouldCopyConfig = options.defaults
+      ? (worktreeDefaults?.copyConfig ?? true)
+      : options.nonInteractive || effectivePreset !== undefined || await p.confirm({
+          message: `Copy ${sourceConfig} to the new worktree?`,
+          initialValue: true,
+        });
     if (p.isCancel(shouldCopyConfig) || !shouldCopyConfig) {
       p.log.info("Skipped Quickenv config copy");
     } else {
@@ -661,15 +909,36 @@ async function createWorktree(branchArg: string | WorktreeOptions, opts?: Worktr
   await saveState(newState, statePath);
   p.log.success("Created .quickenv.state");
 
-  const preset = await configureWorktreePreset(worktreePath, branch, options);
+  const preset = await configureWorktreePreset(
+    worktreePath,
+    branch,
+    { ...options, preset: effectivePreset, skipPreset: effectiveSkipPreset },
+    defaultNewPreset,
+  );
 
   // Run post-worktree hook if it exists
-  await runPostWorktreeHook(mainWorktree, worktreePath, branch, preset, options.hookArgs);
+  const effectiveHookArgs = [
+    ...(worktreeDefaults?.hookArgs ?? []),
+    ...(options.hookArgs ?? []),
+  ];
+  await runPostWorktreeHook(
+    mainWorktree,
+    worktreePath,
+    branch,
+    preset,
+    effectiveHookArgs,
+    { defaults: Boolean(options.defaults) },
+  );
 
   // Summary
   p.outro("Worktree created successfully!");
 
-  if (options.switch !== false && !options.nonInteractive) {
+  const shouldSwitch = options.switchExplicit
+    ? options.switch !== false
+    : options.switch === false
+      ? false
+      : (worktreeDefaults?.switch ?? true);
+  if (shouldSwitch && !options.nonInteractive) {
     const shell = process.env.SHELL || "sh";
     p.log.info(`Opening ${shell} in ${worktreePath}. Exit the shell to return.`);
     await Bun.spawn([shell], {
@@ -690,12 +959,14 @@ function buildWorktreeCommand(name: string): Command {
     .option("-f, --from <path>", "Source worktree path (defaults to current)")
     .option("--preset <name>", "Activate an existing preset without the setup prompts")
     .option("--skip-preset", "Skip preset setup")
+    .option("--defaults", "Use configured defaults from user config without prompting")
     .option("--non-interactive", "Never prompt or open a shell (automatic without a terminal)")
     .option("--verbose", "Print each copied file path")
     .option("--no-switch", "Do not open a shell in the new worktree")
-    .action(async (branch, hookArgs, options) => {
+    .action(async (branch, hookArgs, options, command) => {
       try {
-        await createWorktree(branch, { ...options, hookArgs });
+        const switchExplicit = command.getOptionValueSource("switch") === "cli";
+        await createWorktree(branch, { ...options, switchExplicit, hookArgs });
       } catch (error) {
         p.log.error(error instanceof Error ? error.message : String(error));
         process.exitCode = 1;

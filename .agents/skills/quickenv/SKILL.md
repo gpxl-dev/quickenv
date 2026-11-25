@@ -38,7 +38,7 @@ quickenv delete <key> --preset <preset> # Delete source definition; inheritance 
 quickenv reset                        # Discard temporary updates and regenerate files
 quickenv edit                         # Open a source file in an editor
 quickenv extract                      # Move the active YAML source to shared storage
-quickenv worktree <branch>            # Create a worktree with quickenv setup
+quickenv worktree <branch> [--defaults] # Create a worktree with quickenv setup (or user defaults)
 ```
 
 Omitting the value from `set`, using an empty value, or storing the exact string `UNSET` creates an unset tombstone. This suppresses inherited values. Use `delete` to remove the source definition; an inherited value can then become active. Confirm the user's intent before either operation.

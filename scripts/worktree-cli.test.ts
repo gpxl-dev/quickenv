@@ -67,3 +67,169 @@ test("worktree CLI configures unattended worktrees and rejects unsafe requests",
     await rm(temp, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("worktree CLI --defaults applies user config and notifies post-worktree hooks", async () => {
+  const temp = await mkdtemp(join(tmpdir(), "quickenv-worktree-defaults-"));
+  const sharedDir = join(temp, "shared");
+  const worktreesDir = join(temp, "worktrees");
+  const repo = join(worktreesDir, "main");
+  const sharedSource = join(sharedDir, "app.env.quick.yaml");
+  const userConfigPath = join(temp, "user-config.yaml");
+
+  const run = async (
+    args: string[],
+    envOverrides: Record<string, string | undefined> = {},
+    entry = cli,
+  ) => {
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      QUICKENV_CONFIG: userConfigPath,
+    };
+    for (const [key, value] of Object.entries(envOverrides)) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+    const proc = Bun.spawn(
+      [process.execPath, entry, ...(entry === cli ? ["worktree"] : []), ...args],
+      {
+        cwd: repo,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 10_000,
+      },
+    );
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { code, output: stdout + stderr };
+  };
+
+  try {
+    await mkdir(sharedDir, { recursive: true });
+    await mkdir(join(repo, ".quickenv/hooks"), { recursive: true });
+    await Bun.write(join(repo, "quickenv.yaml"), 'projects: ["."]\n');
+    await Bun.write(join(repo, ".gitignore"), ".quickenv/\n.env\n");
+    await Bun.write(
+      sharedSource,
+      'local:\n  "*":\n    MODE: development\n    DB_NAME: app_local\n',
+    );
+    await Bun.write(
+      join(repo, ".quickenv/.quickenv.state"),
+      JSON.stringify({ envPath: sharedSource }, null, 2),
+    );
+    await Bun.write(
+      join(repo, ".quickenv/hooks/post-worktree.sh"),
+      'printf "defaults=%s preset=%s args=%s" "${QUICKENV_DEFAULTS:-unset}" "${QUICKENV_PRESET:-unset}" "$*" > "$WORKTREE_PATH/hook-info.txt"\n',
+    );
+    await $`git -C ${repo} init`.quiet();
+    await $`git -C ${repo} add .`.quiet();
+    await $`git -C ${repo} -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -m initial`.quiet();
+
+    // Missing config fails before mutating git worktrees.
+    const missing = await run(["curve-separation", "--defaults"]);
+    expect(missing.code).not.toBe(0);
+    expect(missing.output).toContain(userConfigPath);
+    expect(
+      (await $`git -C ${repo} worktree list --porcelain`.quiet())
+        .text()
+        .match(/^worktree /gm),
+    ).toHaveLength(1);
+
+    // Invalid parent preset fails before mutating git worktrees.
+    await Bun.write(
+      userConfigPath,
+      [
+        "worktree:",
+        "  preset:",
+        "    mode: new",
+        "    source: worktree",
+        "    extends: nonexistent",
+      ].join("\n"),
+    );
+    const badParent = await run(["curve-separation", "--defaults"]);
+    expect(badParent.code).not.toBe(0);
+    expect(badParent.output).toContain("nonexistent");
+    expect(
+      (await $`git -C ${repo} worktree list --porcelain`.quiet())
+        .text()
+        .match(/^worktree /gm),
+    ).toHaveLength(1);
+
+    // Valid defaults create a worktree-local preset extending local and notify the hook.
+    await Bun.write(
+      userConfigPath,
+      [
+        "worktree:",
+        "  hookArgs:",
+        "    - --from-config",
+        "  preset:",
+        "    mode: new",
+        "    source: worktree",
+        "    extends: local",
+      ].join("\n"),
+    );
+    const created = await run(["curve-separation", "--defaults", "--", "--extra"]);
+    expect(created.code).toBe(0);
+
+    const target = join(worktreesDir, "curve-separation");
+    expect(
+      Bun.YAML.parse(
+        await Bun.file(join(target, ".quickenv/.env.worktree.yaml")).text(),
+      ),
+    ).toEqual({
+      "worktree-curve-separation": {
+        extends: "local",
+      },
+    });
+    expect(await Bun.file(join(target, ".quickenv/.quickenv.state")).json()).toEqual({
+      envPath: [sharedSource, ".quickenv/.env.worktree.yaml"],
+      activePreset: "worktree-curve-separation",
+      isProtected: false,
+    });
+    expect(await Bun.file(join(target, ".env")).text()).toContain("MODE=development");
+    expect(await Bun.file(join(target, "hook-info.txt")).text()).toBe(
+      "defaults=1 preset=worktree-curve-separation args=--from-config --extra",
+    );
+
+    // Without --defaults, QUICKENV_DEFAULTS is not set even if leaked from parent env.
+    const withoutDefaults = await run(
+      ["no-defaults", "--preset", "local"],
+      { QUICKENV_DEFAULTS: "1" },
+    );
+    expect(withoutDefaults.code).toBe(0);
+    expect(
+      await Bun.file(join(worktreesDir, "no-defaults/hook-info.txt")).text(),
+    ).toBe("defaults=unset preset=local args=");
+
+    // Repo overrides and CLI overrides work together cleanly.
+    await Bun.write(
+      userConfigPath,
+      [
+        "worktree:",
+        "  preset:",
+        "    mode: skip",
+        "repos:",
+        `  ${JSON.stringify(temp)}:`,
+        "    worktree:",
+        "      preset:",
+        "        mode: existing",
+        "        name: local",
+      ].join("\n"),
+    );
+    const repoOverride = await run(["repo-override", "--defaults"], {}, standalone);
+    expect(repoOverride.code).toBe(0);
+    expect(
+      (await Bun.file(join(worktreesDir, "repo-override/.quickenv/.quickenv.state")).json())
+        .activePreset,
+    ).toBe("local");
+    expect(
+      await Bun.file(join(worktreesDir, "repo-override/hook-info.txt")).text(),
+    ).toBe("defaults=1 preset=local args=");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 60_000);
