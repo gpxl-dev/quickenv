@@ -222,6 +222,14 @@ quickenv worktree provider-release --path ../repo-provider-release --preset loca
 
 `--preset <name>` skips the preset setup prompts and automatically copies the default secret source if needed. Use `--skip-preset` to leave the worktree without an active preset instead.
 
+To set up a worktree that another tool created, run this inside it:
+
+```bash
+quickenv worktree --existing
+```
+
+It copies the `.worktreeinclude` files, links the secret source, activates a preset and runs the post-worktree hook. The source is the repository's primary worktree, or `--from <path>`. The preset is `--preset <name>`, then the worktree's own active preset, then the source's. Running it again keeps the worktree's existing files and source links. Pass `--skip-hook` to leave out the hook, for example when it prompts.
+
 For reusable personal defaults stored outside any repository, create `~/.config/quickenv/config.yaml` (or set `$XDG_CONFIG_HOME` / `$QUICKENV_CONFIG`) and pass `--defaults`:
 
 ```yaml

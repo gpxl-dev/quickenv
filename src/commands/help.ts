@@ -84,6 +84,8 @@ ${b("Commands")}
   format                       format active YAML sources using block style
   worktree [branch] [--defaults] [--no-switch]
                                create a git worktree and open a shell in it
+  worktree --existing [--skip-hook]
+                               set up the current worktree, created by another tool
   man                          print this reference
 
 ${b("Root traversal")}

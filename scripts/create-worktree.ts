@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { Command } from "commander";
 import * as p from "@clack/prompts";
-import { copyFile, mkdir } from "node:fs/promises";
+import { copyFile, mkdir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "path";
 import { $ } from "bun";
 import {
@@ -35,6 +35,8 @@ interface WorktreeOptions {
   branch?: string;
   path?: string;
   from?: string;
+  existing?: boolean;
+  skipHook?: boolean;
   switch?: boolean;
   switchExplicit?: boolean;
   preset?: string;
@@ -493,7 +495,8 @@ export async function resolveWorktreeBranchSource(
 export async function copyWorktreeIncludeFiles(
   mainWorktree: string,
   targetWorktree: string,
-  includeFile: string = ".worktreeinclude"
+  includeFile: string = ".worktreeinclude",
+  { overwrite = true }: { overwrite?: boolean } = {},
 ): Promise<string[]> {
   const includePath = join(mainWorktree, includeFile);
   const file = Bun.file(includePath);
@@ -522,6 +525,7 @@ export async function copyWorktreeIncludeFiles(
     for await (const filePath of glob.scan({ cwd: mainWorktree, dot: true })) {
       const source = join(mainWorktree, filePath);
       const target = join(targetWorktree, filePath);
+      if (!overwrite && (await Bun.file(target).exists())) continue;
 
       copies.push({ source, target });
       targetDirectories.add(dirname(target));
@@ -704,6 +708,97 @@ async function runPostWorktreeHook(
   } catch (error) {
     p.log.warn(`Failed to run post-worktree hook: ${error}`);
   }
+}
+
+async function findPrimaryWorktree(cwd: string): Promise<string> {
+  const output = await $`git -C ${cwd} worktree list --porcelain`.quiet().text();
+  const primary = output.match(/^worktree (.+)$/m)?.[1];
+  if (!primary) throw new Error("Could not find the repository's primary worktree.");
+  return primary;
+}
+
+async function findGitCommonDir(cwd: string): Promise<string> {
+  const output = await $`git -C ${cwd} rev-parse --path-format=absolute --git-common-dir`
+    .quiet()
+    .text();
+  return realpath(output.trim());
+}
+
+// Sets up a worktree that another tool already created. Safe to run again: files
+// and Quickenv state that the worktree already has are kept.
+async function setupExistingWorktree(options: WorktreeOptions): Promise<void> {
+  if (options.branch) {
+    throw new Error("--existing sets up the current worktree and does not take a branch name.");
+  }
+  if (options.path || options.defaults) {
+    throw new Error("--existing cannot be used with --path or --defaults.");
+  }
+  if (options.preset !== undefined && options.skipPreset) {
+    throw new Error("--preset and --skip-preset cannot be used together.");
+  }
+  const nonInteractive = options.nonInteractive || !process.stdin.isTTY;
+
+  p.intro("quickenv worktree --existing");
+
+  const target = await realpath(await findGitRoot(process.cwd()));
+  const source = await realpath(
+    options.from ? await findGitRoot(resolve(options.from)) : await findPrimaryWorktree(target),
+  );
+  if (source === target) {
+    throw new Error("This is the source worktree. Run --existing inside the worktree to set up.");
+  }
+  if ((await findGitCommonDir(source)) !== (await findGitCommonDir(target))) {
+    throw new Error(`${source} is not a worktree of the same repository.`);
+  }
+
+  const sourceState = (await loadState(join(source, ".quickenv/.quickenv.state"))) as WorktreeState;
+  const statePath = join(target, ".quickenv/.quickenv.state");
+  const currentState = (await loadState(statePath)) as WorktreeState;
+  const preset = options.skipPreset
+    ? undefined
+    : (options.preset ?? currentState.activePreset ?? sourceState.activePreset);
+  if (!preset && !options.skipPreset) {
+    throw new Error(`${source} has no active preset. Pass --preset <name> or --skip-preset.`);
+  }
+
+  p.log.step(`Setting up ${target} from ${source}`);
+
+  const copiedFiles = await copyWorktreeIncludeFiles(source, target, undefined, {
+    overwrite: false,
+  });
+  p.log.success(`Copied ${copiedFiles.length} file(s) from .worktreeinclude`);
+  if (options.verbose) {
+    for (const file of copiedFiles) console.log(`  • ${file}`);
+  }
+  await copyQuickenvConfig(source, target);
+
+  if (!currentState.envPath && sourceState.envPath) {
+    // The worktree can be anywhere, so paths that leave the source must be absolute.
+    const inheritPath = (path: string) =>
+      path.startsWith("../") ? resolve(source, path) : path;
+    await saveState(
+      {
+        ...currentState,
+        envPath: Array.isArray(sourceState.envPath)
+          ? sourceState.envPath.map(inheritPath)
+          : inheritPath(sourceState.envPath),
+      },
+      statePath,
+    );
+  }
+
+  const branch = (await $`git -C ${target} branch --show-current`.quiet().text()).trim();
+  await configureWorktreePreset(target, branch, {
+    ...options,
+    preset,
+    nonInteractive,
+  });
+
+  if (!options.skipHook) {
+    await runPostWorktreeHook(source, target, branch, preset, options.hookArgs);
+  }
+
+  p.outro("Worktree set up successfully!");
 }
 
 async function createWorktree(branchArg: string | WorktreeOptions, opts?: WorktreeOptions) {
@@ -921,14 +1016,16 @@ async function createWorktree(branchArg: string | WorktreeOptions, opts?: Worktr
     ...(worktreeDefaults?.hookArgs ?? []),
     ...(options.hookArgs ?? []),
   ];
-  await runPostWorktreeHook(
-    mainWorktree,
-    worktreePath,
-    branch,
-    preset,
-    effectiveHookArgs,
-    { defaults: Boolean(options.defaults) },
-  );
+  if (!options.skipHook) {
+    await runPostWorktreeHook(
+      mainWorktree,
+      worktreePath,
+      branch,
+      preset,
+      effectiveHookArgs,
+      { defaults: Boolean(options.defaults) },
+    );
+  }
 
   // Summary
   p.outro("Worktree created successfully!");
@@ -959,12 +1056,24 @@ function buildWorktreeCommand(name: string): Command {
     .option("-f, --from <path>", "Source worktree path (defaults to current)")
     .option("--preset <name>", "Activate an existing preset without the setup prompts")
     .option("--skip-preset", "Skip preset setup")
+    .option("--existing", "Set up the current worktree, which another tool created, instead of creating one")
+    .option("--skip-hook", "Do not run the post-worktree hook")
     .option("--defaults", "Use configured defaults from user config without prompting")
     .option("--non-interactive", "Never prompt or open a shell (automatic without a terminal)")
     .option("--verbose", "Print each copied file path")
     .option("--no-switch", "Do not open a shell in the new worktree")
     .action(async (branch, hookArgs, options, command) => {
       try {
+        if (options.existing) {
+          // Without a branch, the first argument after -- lands in `branch`.
+          const isHookArg = branch?.startsWith("-");
+          await setupExistingWorktree({
+            ...options,
+            branch: isHookArg ? undefined : branch,
+            hookArgs: isHookArg ? [branch, ...hookArgs] : hookArgs,
+          });
+          return;
+        }
         const switchExplicit = command.getOptionValueSource("switch") === "cli";
         await createWorktree(branch, { ...options, switchExplicit, hookArgs });
       } catch (error) {

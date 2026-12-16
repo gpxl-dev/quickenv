@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { $ } from "bun";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -229,6 +229,64 @@ test("worktree CLI --defaults applies user config and notifies post-worktree hoo
     expect(
       await Bun.file(join(worktreesDir, "repo-override/hook-info.txt")).text(),
     ).toBe("defaults=1 preset=local args=");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("worktree CLI --existing sets up a worktree that git created elsewhere", async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "quickenv-worktree-existing-")));
+  const repo = join(temp, "repos/main");
+  const target = join(temp, "elsewhere/feature");
+  const run = async (cwd: string, args: string[]) => {
+    const proc = Bun.spawn([process.execPath, cli, "worktree", "--existing", ...args], {
+      cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 10_000,
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+    ]);
+    return { code, output: stdout + stderr };
+  };
+  const state = () => Bun.file(join(target, ".quickenv/.quickenv.state")).json();
+  try {
+    await mkdir(join(repo, ".quickenv/hooks"), { recursive: true });
+    await Bun.write(join(repo, "quickenv.yaml"), 'projects: ["."]\npresets:\n  production:\n    protected: true\n');
+    await Bun.write(join(repo, ".gitignore"), ".quickenv/\n.env\nlocal.json\nhook.txt\n");
+    await Bun.write(join(repo, ".worktreeinclude"), "local.json\n");
+    await Bun.write(join(repo, "local.json"), "from main\n");
+    await Bun.write(join(temp, "repos/shared.yaml"), 'local:\n  "*":\n    MODE: development\nother:\n  "*":\n    MODE: other\nproduction:\n  "*":\n    MODE: production\n');
+    await Bun.write(join(repo, ".quickenv/.quickenv.state"), JSON.stringify({ activePreset: "local", envPath: "../shared.yaml" }));
+    await Bun.write(join(repo, ".quickenv/hooks/post-worktree.sh"), 'printf "%s %s" "$BRANCH_NAME" "$*" > "$WORKTREE_PATH/hook.txt"\n');
+    await $`git -C ${repo} init`.quiet();
+    await $`git -C ${repo} add .`.quiet();
+    await $`git -C ${repo} -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -m initial`.quiet();
+    await $`git -C ${repo} worktree add ${target} -b feature`.quiet();
+
+    for (const [cwd, args, message] of [
+      [repo, [], "source worktree"],
+      [target, ["some-branch"], "branch name"],
+      [target, ["--preset", "production"], "protected"],
+    ] as const) {
+      const result = await run(cwd, [...args]);
+      expect(result.code).not.toBe(0);
+      expect(result.output).toContain(message);
+    }
+
+    // Inherits the source's active preset and resolves its relative source path.
+    expect((await run(target, ["--skip-hook"])).code).toBe(0);
+    expect(await Bun.file(join(target, ".env")).text()).toContain("MODE=development");
+    expect(await Bun.file(join(target, "local.json")).text()).toBe("from main\n");
+    expect(await state()).toMatchObject({ activePreset: "local", envPath: join(temp, "repos/shared.yaml") });
+    expect(await Bun.file(join(target, "hook.txt")).exists()).toBe(false);
+
+    // A second run keeps the worktree's own files and preset.
+    await Bun.write(join(target, "local.json"), "edited\n");
+    expect((await run(target, ["--preset", "other", "--skip-hook"])).code).toBe(0);
+    expect((await run(target, ["--", "--flag", "value"])).code).toBe(0);
+    expect((await state()).activePreset).toBe("other");
+    expect(await Bun.file(join(target, ".env")).text()).toContain("MODE=other");
+    expect(await Bun.file(join(target, "local.json")).text()).toBe("edited\n");
+    expect(await Bun.file(join(target, "hook.txt")).text()).toBe("feature --flag value");
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
